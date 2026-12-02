@@ -1,5 +1,5 @@
 use alloy::contract::Error as ContractError;
-use alloy::ens::{ENS_ADDRESS, namehash};
+use alloy::ens::namehash;
 use alloy::primitives::{Address, B256, Bytes as AlloyBytes, address, keccak256};
 use alloy::providers::{DynProvider, Provider};
 use alloy::rpc::types::TransactionRequest;
@@ -21,22 +21,23 @@ use crate::site_error;
 use crate::state::AppState;
 
 sol! {
-    #[sol(rpc)]
-    contract EnsRegistry {
-        function resolver(bytes32 node) view returns (address);
-    }
-
-    #[sol(rpc)]
     interface EnsResolver {
         function addr(bytes32 node) view returns (address);
         function contenthash(bytes32 node) view returns (bytes);
     }
 
-    #[sol(rpc)]
-    interface EnsExtendedResolver {
-        function supportsInterface(bytes4 interfaceId) view returns (bool);
-        function resolve(bytes name, bytes data) view returns (bytes);
+    interface UniversalResolver {
+        function resolve(bytes name, bytes data) view returns (bytes, address);
     }
+
+    #[derive(Debug)]
+    error ResolverNotFound(bytes name);
+
+    #[derive(Debug)]
+    error ResolverNotContract(bytes name, address resolver);
+
+    #[derive(Debug)]
+    error UnsupportedResolverProfile(bytes4 selector);
 
     #[sol(rpc)]
     contract WeiNameService {
@@ -82,7 +83,8 @@ const HELIOS_MAX_RETRYABLE_SYNC_LAG_SECS: u64 = 300;
 const HELIOS_RESTART_SYNC_LAG_SECS: u64 = 3600;
 const HELIOS_RESTART_WAIT_TIMEOUT_SECS: u64 = 15;
 const LOOKUP_RETRY_DELAYS_MS: &[u64] = &[300, 1000];
-const ENSIP10_INTERFACE_ID: [u8; 4] = 0x9061b923_u32.to_be_bytes();
+// Stable proxy; ENS Labs upgrades the implementation behind it for ENSv2.
+const UNIVERSAL_RESOLVER: Address = address!("0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe");
 const MAX_CCIP_REDIRECTS: usize = 4;
 
 const IPFS_CODEC: u64 = 0xe3;
@@ -191,7 +193,7 @@ struct GatewayRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Ensip10Resolution<T> {
+struct ResolvedValue<T> {
     value: T,
     resolution: ContenthashResolution,
 }
@@ -1115,137 +1117,99 @@ pub async fn resolve_address(state: &AppState, host: &str) -> Result<Option<Addr
 
 async fn resolve_ens_contenthash_record_once(state: &AppState, ens_name: &str) -> Result<ContenthashLookup> {
     let node: B256 = namehash(ens_name);
-    let provider = state.ens_provider.as_ref();
-    let registry = EnsRegistry::new(ENS_ADDRESS, provider);
-    let resolver_addr: Address = registry
-        .resolver(node)
-        .call()
-        .await
-        .wrap_err("Failed to resolve ENS resolver address")?;
-
-    if resolver_addr == Address::ZERO {
+    let Some(resolved) =
+        resolve_via_universal_resolver(state, ens_name, EnsResolver::contenthashCall { node })
+            .await
+            .wrap_err("Failed to resolve ENS contenthash")?
+    else {
         return Ok(ContenthashLookup {
             record: ContenthashRecord::Missing,
             resolution: ContenthashResolution::Onchain,
         });
-    }
-
-    if resolver_supports_ensip10(provider, resolver_addr)
-        .await
-        .wrap_err("Failed to determine ENSIP-10 support for ENS resolver")?
-    {
-        let resolved = resolve_ensip10_call(
-            state,
-            resolver_addr,
-            ens_name,
-            EnsResolver::contenthashCall { node },
-        )
-        .await
-        .wrap_err("Failed to resolve ENS contenthash via ENSIP-10")?;
-
-        return Ok(ContenthashLookup {
-            record: inspect_contenthash(&resolved.value),
-            resolution: resolved.resolution,
-        });
-    }
-
-    let resolver = EnsResolver::new(resolver_addr, provider);
-    let contenthash = resolver
-        .contenthash(node)
-        .call()
-        .await
-        .wrap_err("Failed to resolve ENS contenthash")?;
+    };
 
     Ok(ContenthashLookup {
-        record: inspect_contenthash(&contenthash),
-        resolution: ContenthashResolution::Onchain,
+        record: inspect_contenthash(&resolved.value),
+        resolution: resolved.resolution,
     })
 }
 
 async fn resolve_ens_address_once(state: &AppState, ens_name: &str) -> Result<Option<Address>> {
     let node: B256 = namehash(ens_name);
-    let provider = state.ens_provider.as_ref();
-    let registry = EnsRegistry::new(ENS_ADDRESS, provider);
-    let resolver_addr: Address = registry
-        .resolver(node)
-        .call()
-        .await
-        .wrap_err("Failed to resolve ENS resolver address")?;
-
-    if resolver_addr == Address::ZERO {
-        return Ok(None);
-    }
-
-    if resolver_supports_ensip10(provider, resolver_addr)
-        .await
-        .wrap_err("Failed to determine ENSIP-10 support for ENS resolver")?
-    {
-        let resolved = resolve_ensip10_call(
-            state,
-            resolver_addr,
-            ens_name,
-            EnsResolver::addrCall { node },
-        )
-        .await
-        .wrap_err("Failed to resolve ENS address via ENSIP-10")?;
-
-        return Ok((resolved.value != Address::ZERO).then_some(resolved.value));
-    }
-
-    let resolver = EnsResolver::new(resolver_addr, provider);
-    let address = resolver
-        .addr(node)
-        .call()
+    let resolved = resolve_via_universal_resolver(state, ens_name, EnsResolver::addrCall { node })
         .await
         .wrap_err("Failed to resolve ENS address")?;
 
-    Ok((address != Address::ZERO).then_some(address))
+    Ok(resolved
+        .map(|resolved| resolved.value)
+        .filter(|address| *address != Address::ZERO))
 }
 
-async fn resolver_supports_ensip10(provider: &DynProvider, resolver_addr: Address) -> Result<bool> {
-    match EnsExtendedResolver::new(resolver_addr, provider)
-        .supportsInterface(ENSIP10_INTERFACE_ID.into())
-        .call()
-        .await
-    {
-        Ok(supported) => Ok(supported),
-        Err(ContractError::ZeroData(_, _)) => Ok(false),
-        Err(err) => Err(err).wrap_err("ENSIP-10 support probe failed"),
-    }
-}
-
-async fn resolve_ensip10_call<T>(
+/// Returns `None` when the name has no usable resolver or the resolver lacks the profile.
+async fn resolve_via_universal_resolver<T>(
     state: &AppState,
-    resolver_addr: Address,
     ens_name: &str,
     inner_call: T,
-) -> Result<Ensip10Resolution<T::Return>>
+) -> Result<Option<ResolvedValue<T::Return>>>
 where
     T: SolCall,
 {
-    let dns_name = dns_encode_name(ens_name)?;
-    let resolve_call = EnsExtendedResolver::resolveCall {
-        name: dns_name,
+    let resolve_call = UniversalResolver::resolveCall {
+        name: dns_encode_name(ens_name)?,
         data: AlloyBytes::from(inner_call.abi_encode()),
     };
-    let outcome = call_with_offchain_lookup(
+    let outcome = match call_with_offchain_lookup(
         state,
-        resolver_addr,
+        UNIVERSAL_RESOLVER,
         AlloyBytes::from(resolve_call.abi_encode()),
     )
-    .await?;
-    let encoded_value = EnsExtendedResolver::resolveCall::abi_decode_returns(outcome.data.as_ref())
-        .wrap_err("Failed to decode ENSIP-10 resolve() response")?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) if is_unresolvable_name_error(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let encoded_value = UniversalResolver::resolveCall::abi_decode_returns(outcome.data.as_ref())
+        .wrap_err("Failed to decode Universal Resolver response")?
+        ._0;
     let value = T::abi_decode_returns(encoded_value.as_ref())
-        .wrap_err("Failed to decode ENSIP-10 inner response")?;
+        .wrap_err("Failed to decode resolver response")?;
 
-    Ok(Ensip10Resolution {
+    Ok(Some(ResolvedValue {
         value,
         resolution: if outcome.used_ccip_read {
             ContenthashResolution::CcipRead
         } else {
             ContenthashResolution::Onchain
         },
+    }))
+}
+
+fn is_unresolvable_name_error(err: &Report) -> bool {
+    err.downcast_ref::<ContractError>()
+        .and_then(contract_revert_data)
+        .is_some_and(|data| is_unresolvable_name_revert(&data))
+}
+
+fn is_unresolvable_name_revert(data: &[u8]) -> bool {
+    let Some(selector) = data.get(..4) else {
+        return false;
+    };
+    [
+        ResolverNotFound::SELECTOR,
+        ResolverNotContract::SELECTOR,
+        UnsupportedResolverProfile::SELECTOR,
+    ]
+    .iter()
+    .any(|known| known.as_slice() == selector)
+}
+
+fn contract_revert_data(err: &ContractError) -> Option<AlloyBytes> {
+    err.as_revert_data().or_else(|| match err {
+        ContractError::TransportError(transport) => {
+            extract_revert_data_from_message(&transport.as_error_resp()?.message)
+        }
+        _ => None,
     })
 }
 
@@ -1536,7 +1500,8 @@ mod tests {
     use super::{
         ContenthashRecord, IPFS_CODEC, IPNS_CODEC, ResolvedContenthash, decode_contenthash,
         OffchainLookup, decode_gateway_response_body, dns_encode_name, helios_sync_lag_seconds,
-        extract_revert_data_from_message, inspect_contenthash,
+        ResolverNotFound, UnsupportedResolverProfile, extract_revert_data_from_message,
+        inspect_contenthash, is_unresolvable_name_revert,
         looks_like_offline_lookup_message, looks_like_retryable_lookup_message,
         with_lookup_retries_using_delays,
     };
@@ -1721,6 +1686,18 @@ mod tests {
             hex::encode(encoded.as_ref()),
             "0e73636f747472657072656e6575720365746800"
         );
+    }
+
+    #[test]
+    fn classifies_universal_resolver_missing_name_reverts() {
+        use alloy::sol_types::SolError;
+
+        let not_found = ResolverNotFound { name: dns_encode_name("nope.eth").unwrap() }.abi_encode();
+        let unsupported = UnsupportedResolverProfile { selector: [0xbc, 0x1c, 0x58, 0xd1].into() }.abi_encode();
+        assert!(is_unresolvable_name_revert(&not_found));
+        assert!(is_unresolvable_name_revert(&unsupported));
+        assert!(!is_unresolvable_name_revert(&[0xde, 0xad, 0xbe, 0xef]));
+        assert!(!is_unresolvable_name_revert(&[]));
     }
 
     #[test]
